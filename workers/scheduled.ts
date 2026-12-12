@@ -10,7 +10,7 @@ import { purgeExpiredTrash, resolveTrashRetentionDays } from '../server/usecases
 import { purgeDeletedOrganizations } from '../server/usecases/organization-purge'
 import { purgeExpiredResourceChanges } from '../server/usecases/resource-changes'
 import { reconcileImageDomains } from '../server/usecases/site/image-domain-provider'
-import { INSTANCE_TELEMETRY_CRON, reportInstanceTelemetry } from '../server/usecases/site/instance-telemetry'
+import { reportInstanceTelemetry } from '../server/usecases/site/instance-telemetry'
 import { runLicensingRefresh } from '../server/usecases/site/licensing'
 import { syncPendingCloudTrafficReports } from '../server/usecases/store/traffic-metering'
 import { evictTorrents } from '../server/usecases/torrents/eviction'
@@ -28,38 +28,56 @@ export interface ScheduledEnv {
 }
 
 const TRAFFIC_SYNC_CRON = '*/10 * * * *'
-const STATS_ROLLUP_CRON = '10 * * * *'
+const LICENSING_REFRESH_CRON = '0 */6 * * *'
 const QUOTA_RESET_CRON = '0 0 1 * *'
 const TRASH_PURGE_CRON = '0 4 * * *'
-type ScheduledTrigger = Pick<ScheduledEvent, 'cron'>
+type ScheduledTrigger = Pick<ScheduledEvent, 'cron' | 'scheduledTime'>
 
 function envAllowsIp(value: string | undefined): boolean {
   return !['0', 'false', 'no', 'off'].includes(value?.trim().toLowerCase() ?? '')
+}
+
+async function reportTelemetry(deps: ReturnType<typeof createDeps>, cron: string, env: ScheduledEnv): Promise<void> {
+  await reportInstanceTelemetry(deps, {
+    config: {
+      allowIp: envAllowsIp(env.ZPAN_TELEMETRY_ALLOW_IP),
+    },
+    cron,
+    trigger: 'scheduled',
+    runtime: {
+      runtime: 'workerd',
+      platform: 'cloudflare-workers',
+    },
+  })
 }
 
 export async function handleScheduled(event: ScheduledTrigger, env: ScheduledEnv): Promise<void> {
   const platform = createCloudflarePlatform(env)
   const deps = createDeps(platform)
   const cloudBaseUrl = env.ZPAN_CLOUD_URL ?? ZPAN_CLOUD_URL_DEFAULT
+  const scheduledAt = new Date(event.scheduledTime)
+
   if (event.cron === TRAFFIC_SYNC_CRON) {
     await deps.quota.reconcileFreePlanBaselines()
-    await Promise.all([
+    const jobs: Promise<unknown>[] = [
       syncPendingCloudTrafficReports(deps, { cloudBaseUrl }),
       syncPendingRemoteDownloadUsageReports(deps, { cloudBaseUrl }),
-      backgroundJobsEnabled(platform) ? sweepMediaLibraries(deps, { cloudBaseUrl }) : undefined,
       evictTorrents(deps),
-    ])
-    return
-  }
+    ]
+    if (backgroundJobsEnabled(platform)) jobs.push(sweepMediaLibraries(deps, { cloudBaseUrl }))
 
-  if (event.cron === STATS_ROLLUP_CRON) {
-    const now = new Date()
-    await Promise.all([
-      deps.adminStats.refreshHourlyRollups(now),
-      deps.webdavState.purgeExpiredLocks(),
-      purgeExpiredResourceChanges(deps, now),
-      reconcileImageDomains(deps),
-    ])
+    // This trigger also fires at minute 10 of every hour, replacing the
+    // dedicated hourly stats trigger without changing its cadence.
+    if (scheduledAt.getUTCMinutes() === 10) {
+      const now = scheduledAt
+      jobs.push(
+        deps.adminStats.refreshHourlyRollups(now),
+        deps.webdavState.purgeExpiredLocks(),
+        purgeExpiredResourceChanges(deps, now),
+        reconcileImageDomains(deps),
+      )
+    }
+    await Promise.all(jobs)
     return
   }
 
@@ -74,20 +92,13 @@ export async function handleScheduled(event: ScheduledTrigger, env: ScheduledEnv
     return
   }
 
-  if (event.cron === INSTANCE_TELEMETRY_CRON) {
-    await reportInstanceTelemetry(deps, {
-      config: {
-        allowIp: envAllowsIp(env.ZPAN_TELEMETRY_ALLOW_IP),
-      },
-      cron: event.cron,
-      trigger: 'scheduled',
-      runtime: {
-        runtime: 'workerd',
-        platform: 'cloudflare-workers',
-      },
-    })
-    return
-  }
+  if (event.cron === LICENSING_REFRESH_CRON) {
+    await runLicensingRefresh(deps, cloudBaseUrl)
 
-  await runLicensingRefresh(deps, cloudBaseUrl)
+    // The 6-hour licensing trigger also lands at 00:00 and 12:00 UTC.
+    // Report telemetry only on those two runs, preserving its 12-hour cadence.
+    if (scheduledAt.getUTCHours() % 12 === 0) {
+      await reportTelemetry(deps, LICENSING_REFRESH_CRON, env)
+    }
+  }
 }
